@@ -47,14 +47,6 @@ tasks:
       - dir: examples
         cmd: go mod tidy
 
-  examples:
-    desc: Build the examples
-    dir: examples
-    env:
-      CGO_ENABLED: '1'
-    cmds:
-      - go build ./...
-
   run:basic:
     desc: Run the basic example (plays assets/rally-bgm.mp3)
     dir: examples
@@ -66,6 +58,13 @@ tasks:
     dir: examples
     deps:
       - basic:web
+      - drums:web
+      - arp:web
+      - automation:web
+      - crossfade:web
+      - orbit:web
+      - doppler:web
+      - compress:web
     cmds:
       - cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" wasm_exec.js
       - |
@@ -89,3 +88,143 @@ tasks:
       - basic/main.wasm
     cmds:
       - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o basic/main.wasm ./basic
+
+  run:drums:
+    desc: Run the drums example (synthesized drum machine)
+    dir: examples
+    cmds:
+      - go run ./drums
+
+  drums:web:
+    desc: Build the drums example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - drums/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - drums/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o drums/main.wasm ./drums
+
+  run:arp:
+    desc: Run the arp example (synthesized arpeggio)
+    dir: examples
+    cmds:
+      - go run ./arp
+
+  arp:web:
+    desc: Build the arp example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - arp/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - arp/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o arp/main.wasm ./arp
+
+  run:automation:
+    desc: Run the automation example (AudioParam automation tour)
+    dir: examples
+    cmds:
+      - go run ./automation
+
+  automation:web:
+    desc: Build the automation example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - automation/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - automation/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o automation/main.wasm ./automation
+
+  run:crossfade:
+    desc: Run the crossfade example (BGM segments with crossfades)
+    dir: examples
+    cmds:
+      - go run ./crossfade
+
+  crossfade:web:
+    desc: Build the crossfade example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - crossfade/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - crossfade/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o crossfade/main.wasm ./crossfade
+
+  run:orbit:
+    desc: Run the orbit example (StereoPanner orbit, headphones recommended)
+    dir: examples
+    cmds:
+      - go run ./orbit
+
+  orbit:web:
+    desc: Build the orbit example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - orbit/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - orbit/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o orbit/main.wasm ./orbit
+
+  run:doppler:
+    desc: Run the doppler example (car pass-by, headphones recommended)
+    dir: examples
+    cmds:
+      - go run ./doppler
+
+  doppler:web:
+    desc: Build the doppler example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - doppler/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - doppler/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o doppler/main.wasm ./doppler
+
+  run:compress:
+    desc: Run the compress example (drums through a master DynamicsCompressor, A/B by ratio)
+    dir: examples
+    cmds:
+      - go run ./compress
+
+  compress:web:
+    desc: Build the compress example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - compress/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - compress/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o compress/main.wasm ./compress

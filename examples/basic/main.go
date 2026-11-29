@@ -26,7 +26,7 @@ import (
 // ../assets: read from disk natively, and fetched relative
 // to the page on the web (the examples folder is served as
 // the document root).
-const assetName = "./assets/rally-bgm.mp3"
+const assetName = "../assets/rally-bgm.mp3"
 
 func main() {
 	utils.OnPlay(play)

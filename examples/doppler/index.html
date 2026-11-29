@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>crossal doppler — web</title>
+</head>
+<body>
+<h1>crossal doppler — web (WASM)</h1>
+<p>A synthesized car pass-by: pitch, loudness and pan follow the Doppler geometry. Headphones recommended.</p>
+<button onclick="startBasic()">Play</button>
+<script src="../wasm_exec.js"></script>
+<script>
+const go = new Go();
+fetch("main.wasm")
+  .then(r => r.arrayBuffer())
+  .then(bytes => WebAssembly.instantiate(bytes, go.importObject))
+  .then(result => go.run(result.instance))
+  .catch(err => console.error(err));
+</script>
+</body>
+</html>

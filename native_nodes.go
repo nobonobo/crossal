@@ -2,11 +2,19 @@
 
 package crossal
 
-import "math"
+import (
+	"math"
 
-// Native node types. Gain, Oscillator and BufferSource render
-// real samples (Phase 1); the rest pass audio through until
-// their DSP lands in Phase 2/3 (see docs/design.md).
+	"github.com/nobonobo/miniaudio"
+)
+
+// Native node types. The graph bookkeeping lives in
+// nativeNode; how a started source's chain is realized on
+// the miniaudio Engine lives in engine_native.go. Convolver
+// and IIRFilter are still value holders only: miniaudio has
+// no equivalent for them, so their audio passes through.
+// DynamicsCompressor is the Phase 3 exception implemented
+// in crossal itself (see compressor_native.go).
 
 type nativeGain struct {
 	nativeNode
@@ -16,22 +24,6 @@ type nativeGain struct {
 var _ GainNode = (*nativeGain)(nil)
 
 func (n *nativeGain) Gain() AudioParam { return n.gain }
-
-func (n *nativeGain) render(rs *renderState, out []float32, frames int) {
-	if n.renderedQuantum == rs.quantum && n.renderedFrames == frames {
-		copy(out, n.outputBuffer(frames))
-		return
-	}
-	in := n.pullInputs(rs, frames)
-	buf := n.outputBuffer(frames)
-	gain := n.gain.valueAt(rs.time)
-	for i := 0; i < frames*2; i++ {
-		buf[i] = in[i] * gain
-	}
-	copy(out, buf)
-	n.renderedQuantum = rs.quantum
-	n.renderedFrames = frames
-}
 
 // --- scheduled sources ---
 
@@ -55,19 +47,6 @@ func (s *nativeScheduledSource) Stop(when float64) {
 	s.stopSet = true
 }
 
-// activeAt reports whether the source is sounding at time t,
-// and updates the ended callback when the stop time passes.
-func (s *nativeScheduledSource) activeAt(t float64) bool {
-	if !s.started || t < s.startTime {
-		return false
-	}
-	if s.stopSet && t >= s.stopTime {
-		s.fireEnded()
-		return false
-	}
-	return true
-}
-
 func (s *nativeScheduledSource) fireEnded() {
 	if !s.endedFired && s.onEnded != nil {
 		s.endedFired = true
@@ -86,7 +65,7 @@ type nativeOscillator struct {
 	typ       OscillatorType
 	frequency *nativeParam
 	detune    *nativeParam
-	phase     float64
+	eng       *sourceEngineState
 }
 
 var _ OscillatorNode = (*nativeOscillator)(nil)
@@ -96,42 +75,26 @@ func (n *nativeOscillator) SetType(t OscillatorType) { n.typ = t }
 func (n *nativeOscillator) Frequency() AudioParam    { return n.frequency }
 func (n *nativeOscillator) Detune() AudioParam       { return n.detune }
 
-// Start shadows the scheduled-source Start to reset the
-// oscillator phase.
+// Start shadows the scheduled-source Start to materialize
+// the oscillator's sound on the engine.
 func (n *nativeOscillator) Start(when float64) {
 	n.nativeScheduledSource.Start(when)
-	n.phase = 0
+	if n.eng == nil {
+		n.eng = &sourceEngineState{owner: n, sched: &n.nativeScheduledSource, kind: sourceOscillator}
+	}
+	n.ctx.registerSource(n.eng)
 }
 
-func (n *nativeOscillator) render(rs *renderState, out []float32, frames int) {
-	if n.renderedQuantum == rs.quantum && n.renderedFrames == frames {
-		copy(out, n.outputBuffer(frames))
-		return
-	}
-	buf := n.outputBuffer(frames)
-	for i := range buf {
-		buf[i] = 0
-	}
-	sampleRate := float64(rs.ctx.sampleRate)
-	for i := 0; i < frames; i++ {
-		t := rs.time + float64(i)/sampleRate
-		if !n.activeAt(t) {
-			continue
-		}
-		freq := float64(n.frequency.valueAt(t)) *
-			math.Pow(2, float64(n.detune.valueAt(t))/1200)
-		n.phase += 2 * math.Pi * freq / sampleRate
-		v := float32(waveform(n.typ, n.phase))
-		buf[i*2] = v
-		buf[i*2+1] = v
-	}
-	copy(out, buf)
-	n.renderedQuantum = rs.quantum
-	n.renderedFrames = frames
+// Stop shadows the scheduled-source Stop to forward the
+// schedule to the engine sound.
+func (n *nativeOscillator) Stop(when float64) {
+	n.nativeScheduledSource.Stop(when)
+	n.ctx.applyStop(n.eng)
 }
 
 // waveform evaluates one oscillator sample at the given phase
-// in radians.
+// in radians. It is used to bake the oscillator wavetables
+// (see engine_native.go), not to render audio.
 func waveform(typ OscillatorType, phase float64) float64 {
 	switch typ {
 	case OscillatorTypeSquare:
@@ -159,13 +122,7 @@ type nativeBufferSource struct {
 	loopStart    float64
 	loopEnd      float64
 	startOffset  float64
-	hasDuration  bool
-	duration     float64
-
-	// Renderer state: playPos is the read position in buffer
-	// frames, advanced per rendered frame.
-	playPos float64
-	posInit bool
+	eng          *sourceEngineState
 }
 
 var _ AudioBufferSourceNode = (*nativeBufferSource)(nil)
@@ -183,79 +140,39 @@ func (n *nativeBufferSource) SetLoopStart(v float64)   { n.loopStart = v }
 func (n *nativeBufferSource) LoopEnd() float64         { return n.loopEnd }
 func (n *nativeBufferSource) SetLoopEnd(v float64)     { n.loopEnd = v }
 
-// Start shadows the scheduled-source Start to reset the
-// read position.
+// Start shadows the scheduled-source Start to materialize
+// the source's sound on the engine.
 func (n *nativeBufferSource) Start(when float64) {
 	n.nativeScheduledSource.Start(when)
-	n.posInit = false
+	if n.eng == nil {
+		n.eng = &sourceEngineState{owner: n, sched: &n.nativeScheduledSource, kind: sourceBuffer}
+	}
+	if buffer, ok := n.buffer.(*nativeBuffer); ok && buffer != nil {
+		n.eng.bufferRate = buffer.sampleRate
+	}
+	n.ctx.registerSource(n.eng)
+}
+
+// Stop shadows the scheduled-source Stop to forward the
+// schedule to the engine sound.
+func (n *nativeBufferSource) Stop(when float64) {
+	n.nativeScheduledSource.Stop(when)
+	n.ctx.applyStop(n.eng)
 }
 
 func (n *nativeBufferSource) StartOffset(when, offset float64) {
-	n.Start(when)
 	n.startOffset = offset
+	n.Start(when)
 }
 
 func (n *nativeBufferSource) StartOffsetDuration(when, offset, duration float64) {
-	n.Start(when)
 	n.startOffset = offset
-	n.hasDuration = true
-	n.duration = duration
-}
-
-func (n *nativeBufferSource) render(rs *renderState, out []float32, frames int) {
-	if n.renderedQuantum == rs.quantum && n.renderedFrames == frames {
-		copy(out, n.outputBuffer(frames))
-		return
-	}
-	buf := n.outputBuffer(frames)
-	for i := range buf {
-		buf[i] = 0
-	}
-	buffer, ok := n.buffer.(*nativeBuffer)
-	if ok && buffer != nil && n.started {
-		if !n.posInit {
-			n.playPos = n.startOffset * float64(buffer.sampleRate)
-			n.posInit = true
-		}
-		sampleRate := float64(rs.ctx.sampleRate)
-		rate := float64(n.playbackRate.valueAt(rs.time)) *
-			math.Pow(2, float64(n.detune.valueAt(rs.time))/1200)
-		step := rate * float64(buffer.sampleRate) / sampleRate
-		loopStart := n.loopStart * float64(buffer.sampleRate)
-		loopEnd := n.loopEnd * float64(buffer.sampleRate)
-		if loopEnd <= loopStart {
-			loopEnd = float64(buffer.length)
-		}
-		length := float64(buffer.length)
-		for i := 0; i < frames; i++ {
-			t := rs.time + float64(i)/sampleRate
-			if !n.activeAt(t) {
-				continue
-			}
-			if n.hasDuration && t-n.startTime >= n.duration {
-				n.fireEnded()
-				continue
-			}
-			if n.playPos >= length {
-				if n.loop && loopEnd > loopStart {
-					span := loopEnd - loopStart
-					n.playPos = loopStart + math.Mod(n.playPos-loopStart, span)
-				} else {
-					n.fireEnded()
-					continue
-				}
-			}
-			if n.loop && n.playPos >= loopEnd && loopEnd > loopStart {
-				n.playPos = loopStart + math.Mod(n.playPos-loopStart, loopEnd-loopStart)
-			}
-			buf[i*2] = buffer.sampleAt(0, n.playPos)
-			buf[i*2+1] = buffer.sampleAt(1, n.playPos)
-			n.playPos += step
-		}
-	}
-	copy(out, buf)
-	n.renderedQuantum = rs.quantum
-	n.renderedFrames = frames
+	// A duration is a stop at when+duration; record it
+	// before Start materializes the sound so the schedule
+	// is part of the sound's setup.
+	n.stopTime = when + duration
+	n.stopSet = true
+	n.Start(when)
 }
 
 // --- processing nodes ---
@@ -267,6 +184,14 @@ type nativeBiquadFilter struct {
 	detune    *nativeParam
 	q         *nativeParam
 	gain      *nativeParam
+
+	// Engine-side state (see engine_native.go).
+	engineNode  *miniaudio.BiquadNode
+	appliedSet  bool
+	appliedType BiquadFilterType
+	appliedFreq float64
+	appliedQ    float64
+	appliedGain float64
 }
 
 var _ BiquadFilterNode = (*nativeBiquadFilter)(nil)
@@ -282,6 +207,10 @@ type nativeDelay struct {
 	nativeNode
 	delayTime *nativeParam
 	maxDelay  float64
+
+	// Engine-side state (see engine_native.go).
+	engineNode        *miniaudio.DelayNode
+	materializedDelay float64
 }
 
 var _ DelayNode = (*nativeDelay)(nil)
@@ -310,6 +239,10 @@ type nativeCompressor struct {
 	ratio     *nativeParam
 	attack    *nativeParam
 	release   *nativeParam
+
+	// Engine-side state (see compressor_native.go).
+	engineNode *miniaudio.ProcessNode
+	dsp        *compressorDSP
 }
 
 var _ DynamicsCompressorNode = (*nativeCompressor)(nil)
@@ -317,9 +250,19 @@ var _ DynamicsCompressorNode = (*nativeCompressor)(nil)
 func (n *nativeCompressor) Threshold() AudioParam { return n.threshold }
 func (n *nativeCompressor) Knee() AudioParam      { return n.knee }
 func (n *nativeCompressor) Ratio() AudioParam     { return n.ratio }
-func (n *nativeCompressor) Reduction() float32    { return 0 }
 func (n *nativeCompressor) Attack() AudioParam    { return n.attack }
 func (n *nativeCompressor) Release() AudioParam   { return n.release }
+
+// Reduction returns the compressor's current gain reduction
+// in dB (zero or negative), as computed by the DSP on the
+// audio thread. It is 0 while the node is not realized on
+// the engine.
+func (n *nativeCompressor) Reduction() float32 {
+	if n.dsp == nil {
+		return 0
+	}
+	return float32(math.Float64frombits(n.dsp.reduction.Load()))
+}
 
 type nativeIIRFilter struct {
 	nativeNode

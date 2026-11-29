@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>crossal compress — web</title>
+</head>
+<body>
+<h1>crossal compress — web (WASM)</h1>
+<p>The drums pattern driven into a master DynamicsCompressor; the ratio alternates every two bars between 20 (limiting) and 1 (bypassed).</p>
+<button onclick="startBasic()">Play</button>
+<script src="../wasm_exec.js"></script>
+<script>
+const go = new Go();
+fetch("main.wasm")
+  .then(r => r.arrayBuffer())
+  .then(bytes => WebAssembly.instantiate(bytes, go.importObject))
+  .then(result => go.run(result.instance))
+  .catch(err => console.error(err));
+</script>
+</body>
+</html>

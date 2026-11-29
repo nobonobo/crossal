@@ -1,5 +1,5 @@
 *.exe
 *.test
 *.out
-examples/basic/main.wasm
+examples/*/main.wasm
 examples/wasm_exec.js

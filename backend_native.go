@@ -4,14 +4,14 @@ package crossal
 
 import (
 	"fmt"
-	"unsafe"
+	"sync"
 
 	"github.com/nobonobo/miniaudio"
 )
 
 // NewAudioContext creates a new AudioContext. On native
-// platforms this is backed by miniaudio, with the node graph
-// rendered in Go (see docs/design.md).
+// platforms this is backed by a miniaudio Engine (see
+// docs/design.md): the engine is created on the first Resume.
 func NewAudioContext(options AudioContextOptions) AudioContext {
 	sampleRate := options.SampleRate
 	if sampleRate == 0 {
@@ -63,18 +63,31 @@ type nativeContext struct {
 	sampleRate float32
 	state      AudioContextState
 
-	device       *miniaudio.Device
-	deviceConfig *miniaudio.DeviceConfig
+	// headless runs the engine without an output device
+	// (miniaudio's NoDevice mode). It exists for tests, which
+	// pump the engine with ReadPCMFrames instead.
+	headless bool
+
+	engine       *miniaudio.Engine
+	engineConfig *miniaudio.EngineConfig
 	destination  *nativeDestination
 	listener     *nativeListener
 
-	// framesRendered counts the frames the renderer has
-	// produced and drives CurrentTime.
-	framesRendered uint64
+	// mu guards the engine-side state: source materialization,
+	// graph rewiring and the process callback's automation
+	// application.
+	mu      sync.Mutex
+	sources []*sourceEngineState
 
-	// quantumCounter is a monotonic render quantum counter
-	// used for per-quantum memoization.
-	quantumCounter uint64
+	// Process-callback bookkeeping for pitch slewing: the
+	// engine time of the previous application.
+	lastProcessTime float64
+	processStarted  bool
+	fxNodes         []fxCarrier
+
+	// oscTables caches the baked oscillator wavetables, one
+	// per waveform type.
+	oscTables map[OscillatorType][]float32
 }
 
 var _ AudioContext = (*nativeContext)(nil)
@@ -83,7 +96,10 @@ func (c *nativeContext) Destination() AudioDestinationNode { return c.destinatio
 func (c *nativeContext) SampleRate() float32               { return c.sampleRate }
 
 func (c *nativeContext) CurrentTime() float64 {
-	return float64(c.framesRendered) / float64(c.sampleRate)
+	if c.engine == nil {
+		return 0
+	}
+	return float64(c.engine.TimeInPCMFrames()) / float64(c.sampleRate)
 }
 
 func (c *nativeContext) Listener() AudioListener { return c.listener }
@@ -92,7 +108,8 @@ func (c *nativeContext) State() AudioContextState {
 }
 
 func (c *nativeContext) BaseLatency() float64 {
-	// One render quantum of latency; refined in Phase 1.
+	// Estimate only: the engine does not expose a precise
+	// figure through the wrapper.
 	return 128.0 / float64(c.sampleRate)
 }
 
@@ -102,30 +119,47 @@ func (c *nativeContext) Resume() Promise[struct{}] {
 	if c.state == AudioContextStateClosed {
 		return rejected[struct{}](fmt.Errorf("crossal: context is closed"))
 	}
-	if c.device == nil {
-		config := miniaudio.NewDeviceConfig(miniaudio.DeviceTypePlayback)
-		config.SetPlaybackFormat(miniaudio.FormatF32)
-		config.SetPlaybackChannels(2)
+	if c.engine == nil {
+		config := miniaudio.NewEngineConfig()
+		config.SetChannels(2)
 		config.SetSampleRate(uint32(c.sampleRate))
-		config.SetDataCallback(func(device *miniaudio.Device, userData any, output, input []byte, frameCount uint32) {
-			if frameCount == 0 || len(output) == 0 || c.state != AudioContextStateRunning {
-				return
+		// Keep the mixing block at the Web Audio render
+		// quantum so automation is applied at least every
+		// 128 frames where the backend allows it.
+		config.SetPeriodSizeInFrames(128)
+		// Sounds inherit this default: their volume changes
+		// are ramped per-sample inside the engine (about
+		// 10 ms at 48 kHz) instead of stepping once per
+		// block, which keeps gain automation such as a
+		// setTarget tremolo as smooth as the browser's
+		// per-sample evaluation.
+		config.SetDefaultVolumeSmoothTimeInPCMFrames(512)
+		if c.headless {
+			config.SetNoDevice(true)
+		}
+		config.SetProcessUserData(c)
+		config.SetOnProcess(func(userData any, framesOut []float32, frameCount uint64) {
+			if ctx, ok := userData.(*nativeContext); ok {
+				ctx.onEngineProcess()
 			}
-			frames := unsafe.Slice((*float32)(unsafe.Pointer(&output[0])), int(frameCount)*2)
-			c.renderFrames(frames, int(frameCount))
 		})
-		device, err := miniaudio.NewDevice(nil, config)
+		engine, err := miniaudio.NewEngine(config)
 		if err != nil {
 			config.Close()
 			return rejected[struct{}](err)
 		}
-		// The config must outlive the device: the device reads
+		// The config must outlive the engine: the engine reads
 		// its callback registration through it.
-		c.deviceConfig = config
-		c.device = device
-	}
-	if err := c.device.Start(); err != nil {
-		return rejected[struct{}](err)
+		c.engineConfig = config
+		c.engine = engine
+		c.mu.Lock()
+		c.materializePendingLocked()
+		c.mu.Unlock()
+	} else if !c.headless {
+		// A device-backed engine was stopped by Suspend.
+		if err := c.engine.Start(); err != nil {
+			return rejected[struct{}](err)
+		}
 	}
 	c.state = AudioContextStateRunning
 	return resolved(struct{}{})
@@ -133,8 +167,8 @@ func (c *nativeContext) Resume() Promise[struct{}] {
 
 func (c *nativeContext) Suspend() Promise[struct{}] {
 	if c.state == AudioContextStateRunning {
-		if c.device != nil {
-			_ = c.device.Stop()
+		if c.engine != nil && !c.headless {
+			_ = c.engine.Stop()
 		}
 		c.state = AudioContextStateSuspended
 	}
@@ -142,13 +176,23 @@ func (c *nativeContext) Suspend() Promise[struct{}] {
 }
 
 func (c *nativeContext) Close() Promise[struct{}] {
-	if c.device != nil {
-		c.device.Close()
-		c.device = nil
+	c.mu.Lock()
+	for _, st := range c.sources {
+		st.closeSound()
 	}
-	if c.deviceConfig != nil {
-		c.deviceConfig.Close()
-		c.deviceConfig = nil
+	c.sources = nil
+	for _, fx := range c.fxNodes {
+		fx.closeNode()
+	}
+	c.fxNodes = nil
+	c.mu.Unlock()
+	if c.engine != nil {
+		c.engine.Close()
+		c.engine = nil
+	}
+	if c.engineConfig != nil {
+		c.engineConfig.Close()
+		c.engineConfig = nil
 	}
 	c.state = AudioContextStateClosed
 	return resolved(struct{}{})

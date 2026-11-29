@@ -2,6 +2,8 @@
 
 package crossal
 
+import "math"
+
 // --- AudioParam ---
 
 type paramEventKind int
@@ -16,7 +18,8 @@ const (
 )
 
 // paramEvent is one scheduled automation event. Events are
-// recorded now and evaluated by the renderer in Phase 1.
+// recorded now and evaluated by valueAt when the engine
+// backend applies automation (see engine_native.go).
 type paramEvent struct {
 	kind         paramEventKind
 	value        float32
@@ -82,7 +85,8 @@ func (p *nativeParam) CancelAndHoldAtTime(cancelTime float64) {
 // nativeNode is the shared base of the native node types. It
 // records the graph connections in both directions: nodes
 // holds the outgoing edges (for the public API) and inputs
-// the incoming ones (for the pull renderer).
+// the incoming ones. The engine backend resolves chains from
+// these records (see engine_native.go).
 type nativeNode struct {
 	ctx        *nativeContext
 	numInputs  uint32
@@ -93,15 +97,12 @@ type nativeNode struct {
 
 	// owner is the concrete node value (set by the Create*
 	// constructors), used as this node's identity in the
-	// render graph.
-	owner renderer
-
-	// Renderer state.
-	outBuf          []float32
-	inBuf           []float32
-	renderedQuantum uint64
-	renderedFrames  int
+	// connection graph.
+	owner AudioNode
 }
+
+// baseNode exposes the shared node state.
+func (n *nativeNode) baseNode() *nativeNode { return n }
 
 func (n *nativeNode) Context() BaseAudioContext { return n.ctx }
 func (n *nativeNode) NumberOfInputs() uint32    { return n.numInputs }
@@ -135,6 +136,9 @@ func (n *nativeNode) ConnectToNode(destination AudioNode) {
 	if target, ok := destination.(interface{ addInput(AudioNode) }); ok && n.owner != nil {
 		target.addInput(n.owner)
 	}
+	if n.ctx != nil {
+		n.ctx.graphChanged()
+	}
 }
 
 func (n *nativeNode) ConnectToParam(destination AudioParam) {
@@ -154,6 +158,9 @@ func (n *nativeNode) Disconnect() {
 	}
 	n.nodes = nil
 	n.params = nil
+	if n.ctx != nil {
+		n.ctx.graphChanged()
+	}
 }
 
 func (n *nativeNode) DisconnectFromNode(destination AudioNode) {
@@ -162,6 +169,9 @@ func (n *nativeNode) DisconnectFromNode(destination AudioNode) {
 			n.nodes = append(n.nodes[:i], n.nodes[i+1:]...)
 			if target, ok := destination.(interface{ removeInput(AudioNode) }); ok && n.owner != nil {
 				target.removeInput(n.owner)
+			}
+			if n.ctx != nil {
+				n.ctx.graphChanged()
 			}
 			return
 		}
@@ -220,30 +230,73 @@ func (b *nativeBuffer) CopyToChannel(source []float32, channel, bufferOffset uin
 	copy(b.channels[channel][bufferOffset:], source)
 }
 
-// sampleAt reads one channel at a fractional frame position
-// with linear interpolation. Out-of-range channel indexes
-// clamp to the last channel (mono buffers therefore read the
-// same on every channel).
-func (b *nativeBuffer) sampleAt(channel uint32, pos float64) float32 {
-	if len(b.channels) == 0 {
-		return 0
+// --- AudioParam automation evaluation ---
+
+// valueAt evaluates the parameter at time t (in seconds),
+// applying the scheduled automation events. The engine
+// backend calls it from the process callback to push values
+// onto engine objects; it renders no audio itself.
+//
+// The intrinsic value (set by SetValue) is the starting
+// point, as if set at time zero. Events are evaluated in
+// time order.
+func (p *nativeParam) valueAt(t float64) float32 {
+	if len(p.events) == 0 {
+		return p.value
 	}
-	if int(channel) >= len(b.channels) {
-		channel = uint32(len(b.channels) - 1)
-	}
-	data := b.channels[channel]
-	if pos < 0 {
-		pos = 0
-	}
-	index := int(pos)
-	if index >= len(data)-1 {
-		if len(data) == 0 {
-			return 0
+
+	events := append([]paramEvent(nil), p.events...)
+	for i := 1; i < len(events); i++ {
+		for j := i; j > 0 && events[j].time < events[j-1].time; j-- {
+			events[j], events[j-1] = events[j-1], events[j]
 		}
-		return data[len(data)-1]
 	}
-	frac := float32(pos - float64(index))
-	return data[index]*(1-frac) + data[index+1]*frac
+
+	lastTime := 0.0
+	lastValue := float64(p.value)
+	for i, event := range events {
+		if t < event.time {
+			// Inside the transition toward this event.
+			switch event.kind {
+			case paramEventLinearRamp:
+				if event.time == lastTime {
+					return float32(event.value)
+				}
+				ratio := (t - lastTime) / (event.time - lastTime)
+				return float32(lastValue + (float64(event.value)-lastValue)*ratio)
+			case paramEventExponentialRamp:
+				if event.time == lastTime || lastValue == 0 || event.value == 0 {
+					return float32(lastValue)
+				}
+				ratio := (t - lastTime) / (event.time - lastTime)
+				return float32(lastValue * math.Pow(float64(event.value)/lastValue, ratio))
+			default:
+				return float32(lastValue)
+			}
+		}
+		// t is at or past this event.
+		switch event.kind {
+		case paramEventSetValue, paramEventLinearRamp, paramEventExponentialRamp:
+			lastValue = float64(event.value)
+			lastTime = event.time
+		case paramEventSetTarget:
+			if i == len(events)-1 {
+				return float32(float64(event.value) +
+					(lastValue-float64(event.value))*
+						math.Exp(-(t-event.time)/float64(event.timeConstant)))
+			}
+			// The approach continues until the next event:
+			// advance along the curve to that event's time.
+			nextTime := events[i+1].time
+			lastValue = float64(event.value) +
+				(lastValue-float64(event.value))*
+					math.Exp(-(nextTime-event.time)/float64(event.timeConstant))
+			lastTime = nextTime
+		case paramEventCancel, paramEventCancelAndHold:
+			return float32(lastValue)
+		}
+	}
+	return float32(lastValue)
 }
 
 // --- Destination / Listener ---

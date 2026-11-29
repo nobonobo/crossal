@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>crossal crossfade — web</title>
+</head>
+<body>
+<h1>crossal crossfade — web (WASM)</h1>
+<p>rally-bgm.mp3 played in three segments with crossfades.</p>
+<button onclick="startBasic()">Play</button>
+<script src="../wasm_exec.js"></script>
+<script>
+const go = new Go();
+fetch("main.wasm")
+  .then(r => r.arrayBuffer())
+  .then(bytes => WebAssembly.instantiate(bytes, go.importObject))
+  .then(result => go.run(result.instance))
+  .catch(err => console.error(err));
+</script>
+</body>
+</html>

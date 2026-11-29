@@ -1,0 +1,91 @@
+version: '3'
+
+tasks:
+  default:
+    desc: Build (native + wasm) and test
+    deps: [build, build-wasm, test]
+
+  fmt:
+    desc: Format all Go sources
+    cmds:
+      - gofmt -w .
+
+  build:
+    desc: Build the library (native)
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go build ./...
+
+  build-wasm:
+    desc: Build the library for WASM (js/wasm, wasmal backend)
+    env:
+      GOOS: js
+      GOARCH: wasm
+      CGO_ENABLED: '0'
+    cmds:
+      - go build ./...
+
+  vet:
+    desc: Run go vet
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go vet ./...
+
+  test:
+    desc: Run tests
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go test ./...
+
+  tidy:
+    desc: Tidy module dependencies (root and examples)
+    cmds:
+      - go mod tidy
+      - dir: examples
+        cmd: go mod tidy
+
+  examples:
+    desc: Build the examples
+    dir: examples
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go build ./...
+
+  run:basic:
+    desc: Run the basic example (plays assets/rally-bgm.mp3)
+    dir: examples
+    cmds:
+      - go run ./basic
+
+  web:
+    desc: Serve the examples for the web (http://localhost:18080)
+    dir: examples
+    deps:
+      - basic:web
+    cmds:
+      - cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" wasm_exec.js
+      - |
+        server="$(command -v httpserv || true)"
+        if [ -z "$server" ]; then
+          go install 'github.com/mokiat/httpserv@latest'
+          server="$(go env GOPATH)/bin/httpserv"
+        fi
+        "$server" -dir '.' -host '127.0.0.1' -port '18080'
+
+  basic:web:
+    desc: Build the basic example's main.wasm (skipped when up to date)
+    dir: examples
+    sources:
+      - basic/*.go
+      - ../*.go
+      - ../utils/*.go
+      - ../../wasmal/*.go
+      - ../go.mod
+    generates:
+      - basic/main.wasm
+    cmds:
+      - GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o basic/main.wasm ./basic

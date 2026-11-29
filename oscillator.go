@@ -1,0 +1,34 @@
+package crossal
+
+// OscillatorType as described here:
+// https://www.w3.org/TR/webaudio-1.1/#enumdef-oscillatortype
+type OscillatorType string
+
+const (
+	OscillatorTypeSine     OscillatorType = "sine"
+	OscillatorTypeSquare   OscillatorType = "square"
+	OscillatorTypeSawtooth OscillatorType = "sawtooth"
+	OscillatorTypeTriangle OscillatorType = "triangle"
+	OscillatorTypeCustom   OscillatorType = "custom"
+)
+
+// OscillatorNode as described here:
+// https://www.w3.org/TR/webaudio-1.1/#OscillatorNode
+type OscillatorNode interface {
+	AudioScheduledSourceNode
+
+	// Type returns the type of the oscillator. The default
+	// value is "sine".
+	Type() OscillatorType
+
+	// SetType sets the type of the oscillator.
+	SetType(oType OscillatorType)
+
+	// Frequency returns an AudioParam representing the
+	// frequency of the oscillator.
+	Frequency() AudioParam
+
+	// Detune returns an AudioParam representing the detuning
+	// of the oscillator in cents.
+	Detune() AudioParam
+}
